@@ -3,10 +3,27 @@
 
 [![Star History Chart](https://api.star-history.com/svg?repos=LuBanQAQ/neumooc-script&type=date&legend=top-left)](https://star-history.com/#LuBanQAQ/neumooc-script)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange.svg)](https://polyformproject.org/licenses/noncommercial/1.0.0/)
-![Version](https://img.shields.io/badge/version-1.5.0-brightgreen.svg)
+![Version](https://img.shields.io/badge/version-1.7.0-brightgreen.svg)
 ![Language](https://img.shields.io/badge/language-JavaScript-yellow.svg)
 
 一个为东软学院的NEUMOOC平台设计的油猴（Tampermonkey）脚本。
+
+## v1.7.0 更新
+
+- **动作快捷键可自定义**：批量答题 `Alt+W`、全自动循环 `Alt+E`、终止答题 `Alt+2`、解答单题 `Alt+T`，点击键位按钮后直接按下组合键即可重新录制，配置持久化保存。
+- 面板显示/隐藏仍为 `Alt+X`，改为**刷新后默认显示面板**；可在「⌨️ 快捷键」里切回「不显示」，之后按 `Alt+X` 呼出。
+- 新增「恢复默认快捷键」，录制时按 `Delete` / `Backspace` 可解除单个绑定，`Esc` 取消录制。
+- 同一键位被重复绑定时自动解绑旧动作，浏览器保留键（F5 / F12 / Ctrl+W 等）会被拒绝。
+- 数字键按物理键位识别，不受键盘布局与 `AltGr` 影响。
+- 在输入框、代码区、富文本编辑器里打字时不会触发任何全局快捷键。
+
+## v1.6.0 更新
+
+- 新增 **程序设计题** 支持：识别 CodeMirror 6 代码区，读取题目「语言类型」后让 AI 按该语言生成完整代码。
+- 代码写入以 CodeMirror 视图为准（隐藏 `input` 是 `type="text"`，换行会被压平，只能作写入通道），写入后回读校验，不一致则放弃，不会盲目提交。
+- 写入成功后自动点击「提交运行」，并把控制台回显带进运行日志。
+- 程序设计题在批量答题与全自动答题中按**逐题生成**处理，不参与批量 JSON 问答。
+- 修正批量答题时程序设计题的题干取错问题：该类题目的第一个 `.value` 是「语言类型」而非题干。
 
 ## v1.5.0 更新
 
@@ -31,16 +48,13 @@
 
 ### 本地验证
 
-无需安装依赖，使用 Node.js 18 或以上版本运行：
+无需安装依赖，使用 Node.js 18 或以上版本运行语法检查：
 
 ```pwsh
 node --check neumooc-script.user.js
-node --test tests/blank-editor.test.cjs
-node --test tests/anti-check.test.cjs
-node --test tests/panel-hotkey.test.cjs
 ```
 
-回归测试模拟编辑器与答案组件的交互，以及反检测模块的可见性伪装、日志拦截与剪贴板修复，不访问 AI 服务或学习平台。编辑器适配依赖平台当前的 Vue 组件结构及其暴露方法；平台升级后需要重新验证。页面数据校验通过不代表服务器已保存，使用时请切题返回确认。
+> 仓库中的自动化测试文件已于 v1.4 之后的版本移除，这里不再提供 `node --test` 命令。
 
 ## 🚀 安装与设置
 
@@ -141,11 +155,42 @@ API 地址: https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions
 
 ## ⌨️ 快捷键
 
+### 面板显示 / 隐藏
+
 | 快捷键 | 作用 |
 |--------|------|
-| `Alt + X` | 显示 / 隐藏控制面板（面板底部有提示） |
+| `Alt + X` | 显示 / 隐藏控制面板 |
 
-按下快捷键后，控制面板和悬浮球会一起收起，再次按下即可恢复面板。收起动作只影响界面显示，已经启用的答题与反检测功能不受影响。
+按下后控制面板和悬浮球会一起收起，再次按下即可恢复。收起动作只影响界面显示，已经启用的答题与反检测功能不受影响。
+
+**刷新页面后默认显示面板**。不想每次刷新都弹出，在「⌨️ 快捷键」分组里把「刷新后自动显示面板」切到「不显示」即可，设置会被记住，之后按 `Alt + X` 或点悬浮球随时呼出。
+
+### 动作快捷键（可自定义）
+
+「⌨️ 快捷键」分组里四个动作默认键位如下，**全部可以改**：
+
+| 动作 | 默认键位 | 说明 |
+|------|----------|------|
+| 批量回答全部题目 | `Alt + W` | 等价于「🧠 一键提取并答完所有题目」 |
+| 全自动循环答题 | `Alt + E` | 等价于「⚡️ 开始全自动 AI 答题」 |
+| 终止当前答题 | `Alt + 2` | 同时停下批量答题和全自动答题 |
+| 解答当前单题 | `Alt + T` | 等价于「🤖 AI 解答当前题目」 |
+
+**怎么改**：点动作右侧的键位按钮 → 按钮变成「请按组合键…」→ 直接按下你想要的组合键（如 `Ctrl + Alt + K`）→ 自动保存生效。
+
+其他操作：
+
+- `Esc`：录制过程中按下可取消录制（如果该键没被别的动作占用）。
+- `Delete` / `Backspace`：解除当前动作的键位绑定。
+- 「↺ 恢复默认快捷键」：一键还原全部默认值。
+
+注意事项：
+
+- 同一个组合键不能同时绑两个动作，后绑定的会顶掉先前那个。
+- 浏览器保留键（`F5`、`F12`、`Ctrl+W` 等）无法录制，会提示换一个。
+- 在输入框、代码区、富文本编辑器里打字时**不会触发**这些快捷键，不会影响正常答题和写代码。
+- 组合键必须完全一致才触发：绑了 `Alt+W`，按 `Alt+Shift+W` 不会触发。
+- 数字键按物理键位识别（`Digit2` / 小键盘 `Numpad2` 都算 `2`），不受键盘布局或 `AltGr` 影响。
 
 ## 🛡️ 反检测 / 解锁开关
 
