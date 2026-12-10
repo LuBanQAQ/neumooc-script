@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NEUMOOC 智能助手
 // @namespace    http://tampermonkey.net/
-// @version      1.5.1
-// @description  NEUMOOC 智能助手 - 支持单选/多选/判断/填空一键答题，可选考试反检测、复制粘贴解锁与快捷键收起面板
+// @version      1.7.0
+// @description  NEUMOOC 智能助手 - 支持单选/多选/判断/填空/程序设计题一键答题，可自定义动作快捷键，可选考试反检测与复制粘贴解锁
 // @author       LuBanQAQ
 // @license      PolyForm-Noncommercial-1.0.0
 // @match        https://*.neumooc.com/*
@@ -327,16 +327,136 @@
     /* #endregion anti-check */
 
     /* #region panel-hotkey
-     * 快捷键一键收起 / 恢复控制面板。
-     *  - Alt+X：切换面板显示状态；隐藏时不保留悬浮球，便于在考试等场景快速收起。
+     * 快捷键与启动偏好。
+     *  - 面板显示/隐藏：始终可用的 Alt+X（保持原有行为）。
+     *  - 动作快捷键：批量答题 / 全自动 / 终止 / 单题，键位由用户录制并持久化。
+     *  - 启动偏好：刷新后是否自动显示面板；默认关闭，避免每次刷新都弹出。
      */
-    const PANEL_HOTKEY_LABEL = "Alt+X";
+
+    // 每个动作的快捷键默认值。key 为 null 表示默认未绑定。
+    const HOTKEY_STORAGE_KEY = "actionHotkeys";
+    const START_VISIBLE_STORAGE_KEY = "panelVisibleOnStart";
+
+    const HOTKEY_ACTIONS = [
+        { id: "bulk", name: "批量回答全部题目", desc: "一键提取并答完所有题目", def: { key: "W", alt: true, ctrl: false, shift: false } },
+        { id: "auto", name: "全自动循环答题", desc: "逐题作答直到最后一题", def: { key: "E", alt: true, ctrl: false, shift: false } },
+        { id: "stop", name: "终止当前答题", desc: "停止批量答题或全自动答题", def: { key: "2", alt: true, ctrl: false, shift: false } },
+        { id: "single", name: "解答当前单题", desc: "只处理当前这一道题", def: { key: "T", alt: true, ctrl: false, shift: false } },
+    ];
+
+    const ACTION_BY_ID = new Map(HOTKEY_ACTIONS.map((a) => [a.id, a]));
+
+    const cloneCombo = (combo) => (combo ? { key: combo.key, alt: !!combo.alt, ctrl: !!combo.ctrl, shift: !!combo.shift } : null);
+
+    function loadActionHotkeys() {
+        let stored = {};
+        try {
+            const raw = GM_getValue(HOTKEY_STORAGE_KEY, "");
+            stored = raw ? JSON.parse(raw) : {};
+        } catch (error) {
+            stored = {};
+        }
+        const out = {};
+        HOTKEY_ACTIONS.forEach((action) => {
+            out[action.id] = Object.prototype.hasOwnProperty.call(stored, action.id)
+                ? cloneCombo(stored[action.id])
+                : cloneCombo(action.def);
+        });
+        return out;
+    }
+
+    function saveActionHotkeys(map) {
+        try {
+            GM_setValue(HOTKEY_STORAGE_KEY, JSON.stringify(map));
+        } catch (error) {}
+    }
+
+    // 按键事件 -> { key, alt, ctrl, shift }。修饰键单独按下不算一个完整组合。
+    // 数字/字母键统一归一成 event.code 对应的字符（Digit2 -> "2"、KeyQ -> "Q"），
+    // 这样 Alt+数字 这类组合不会因为键盘布局或 AltGr 让 event.key 变成别的符号而失效。
+    function normalizeEventKey(event) {
+        const code = String(event.code || "");
+        const digit = /^Digit([0-9])$/.exec(code);
+        if (digit) return digit[1];
+        const numpad = /^Numpad([0-9])$/.exec(code);
+        if (numpad) return numpad[1];
+        const letter = /^Key([A-Z])$/.exec(code);
+        if (letter) return letter[1];
+        const raw = String(event.key || "");
+        if (!raw) return "";
+        return raw.length === 1 ? raw.toUpperCase() : raw;
+    }
+
+    function comboFromEvent(event) {
+        if (!event) return null;
+        const key = String(event.key || "");
+        if (!key) return null;
+        if (["Alt", "Control", "Shift", "Meta"].includes(key)) return null;
+        return {
+            key: normalizeEventKey(event),
+            alt: !!event.altKey,
+            ctrl: !!event.ctrlKey,
+            shift: !!event.shiftKey,
+        };
+    }
+
+    function comboMatchesEvent(combo, event) {
+        if (!combo || !combo.key || !event) return false;
+        const eventKey = normalizeEventKey(event);
+        if (!eventKey) return false;
+        if (combo.key !== eventKey) return false;
+        if (!!combo.alt !== !!event.altKey) return false;
+        if (!!combo.ctrl !== !!event.ctrlKey) return false;
+        if (!!combo.shift !== !!event.shiftKey) return false;
+        return true;
+    }
+
+    // 组合键显示文本：Alt+Shift+S / Esc / Ctrl+K
+    function formatCombo(combo) {
+        if (!combo || !combo.key) return "未绑定";
+        const parts = [];
+        if (combo.ctrl) parts.push("Ctrl");
+        if (combo.alt) parts.push("Alt");
+        if (combo.shift) parts.push("Shift");
+        const keyName = combo.key === "Escape" ? "Esc"
+            : combo.key === " " ? "Space"
+            : combo.key.length === 1 ? combo.key.toUpperCase()
+            : combo.key;
+        parts.push(keyName);
+        return parts.join("+");
+    }
+
+    // 浏览器保留键：这些组合录进来也用不了，直接拒绝并提示。
+    function isReservedCombo(combo) {
+        if (!combo || !combo.key) return false;
+        if (combo.key === "F5" || combo.key === "F11" || combo.key === "F12") return true;
+        if (combo.ctrl && !combo.alt && !combo.shift && ["W", "T", "N", "R", "L"].includes(combo.key)) return true;
+        return false;
+    }
+
+    function findActionByEvent(event, hotkeys) {
+        for (const action of HOTKEY_ACTIONS) {
+            if (comboMatchesEvent(hotkeys[action.id], event)) return action.id;
+        }
+        return null;
+    }
 
     function isTogglePanelHotkey(event) {
         if (!event || !event.altKey) return false;
         if (event.ctrlKey || event.metaKey || event.shiftKey) return false;
         if (event.code === "KeyX") return true;
         return typeof event.key === "string" && event.key.toLowerCase() === "x";
+    }
+
+    // 输入类元素里按键不应触发全局快捷键，否则会干扰正常打字。
+    function isEditableTarget(event) {
+        const el = event && event.target;
+        if (!el || el.nodeType !== 1) return false;
+        const tag = el.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+        if (el.isContentEditable) return true;
+        // CodeMirror / 富文本编辑器
+        return !!el.closest?.('[contenteditable="true"], .cm-editor, .wangEditor-extra-style');
     }
 
     function createPanelToggle({ panel, floatingBall, onToggle }) {
@@ -423,6 +543,17 @@
         activeAnswerCardNumber: ".right-box .q-num-box.is-q-active",
         blankInput: "input:not([type]):not([readonly]):not([disabled]), input[type='text']:not([readonly]):not([disabled]), textarea:not([readonly]):not([disabled])",
         blankEditor: '[data-slate-editor][contenteditable="true"]',
+        // --- 程序设计题（CodeMirror 6） ---
+        // 代码真实数据源是隐藏的 el-input，CodeMirror 只是渲染层；必须写 input 才能同步 Vue。
+        codeHiddenInput: ".info-box .el-input.el-input--default[style*='display: none'] input.el-input__inner",
+        codeMirrorContent: ".code-mirror-container .cm-content",
+        codeMirrorEditor: ".code-mirror-container .cm-editor",
+        // 控制台：输入区是 textarea，输出区是只读展示，二者不在同一节点。
+        consoleBox: ".console-box",
+        consoleInput: ".console-box .info-cont textarea.el-textarea__inner",
+        consoleSubmit: ".console-box .submit-btn",
+        consoleOutputRadio: ".console-box .radio-btn label.el-radio-button",
+        langLabel: ".info-item .label",
     };
 
     // --- AI 配置 ---
@@ -505,6 +636,19 @@
         .panel-hotkey-hint { margin-top: 7px; text-align: right; color: #94a3b8; font-size: 11px; }
         .panel-hotkey-hint kbd { display: inline-block; padding: 1px 5px; border: 1px solid #dfe5ee; border-bottom-width: 2px; border-radius: 4px; background: #fff; color: #64748b; font-family: inherit; font-size: 10px; font-weight: 700; }
 
+        /* 快捷键设置区 */
+        .hotkey-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-bottom: 1px solid #eef2f7; }
+        .hotkey-row:last-of-type { border-bottom: 0; }
+        .hotkey-copy { flex: 1; min-width: 0; }
+        .hotkey-name { color: #334155; font-weight: 800; font-size: 12px; }
+        .hotkey-desc { margin-top: 2px; color: #94a3b8; font-size: 11px; line-height: 1.4; }
+        #control-panel .hotkey-btn { width: auto; min-width: 96px; min-height: 28px; flex: none; justify-content: center; padding: 4px 9px; border-radius: 6px; border: 1px solid #dfe5ee; background: #fbfdff; color: #475569; font-size: 11px; font-weight: 700; font-family: Consolas, "Courier New", monospace; }
+        #control-panel .hotkey-btn:hover { background: #eef4ff; border-color: #b7c7e6; }
+        #control-panel .hotkey-btn.is-recording { background: #fff7ed; border-color: #fdba74; color: #c2410c; animation: hotkey-pulse 1s ease-in-out infinite; }
+        #control-panel .hotkey-btn.is-unbound { color: #b0b8c4; font-style: italic; font-family: inherit; }
+        @keyframes hotkey-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(251,146,60,0.35); } 50% { box-shadow: 0 0 0 4px rgba(251,146,60,0.12); } }
+        .hotkey-tip { margin-top: 8px; color: #94a3b8; font-size: 11px; line-height: 1.5; }
+
     /* 悬浮球样式 */
     #floating-ball { position: fixed; width: 48px; height: 48px; border-radius: 50%; background-color: #2563eb; color: #fff; display: none; align-items: center; justify-content: center; box-shadow: 0 8px 18px rgba(37,99,235,0.24); z-index: 100001; cursor: move; user-select: none; }
     #floating-ball span { pointer-events: none; font-size: 18px; }
@@ -515,7 +659,7 @@
     panel.id = "control-panel";
     panel.innerHTML = `
         <div id="control-panel-header">
-            <span id="control-panel-title">🎓 智能助手 <span id="control-panel-version">v1.5.0</span></span>
+            <span id="control-panel-title">🎓 智能助手 <span id="control-panel-version">v1.7.0</span></span>
             <span id="minimize-btn">-</span>
         </div>
         <div id="control-panel-body">
@@ -565,6 +709,22 @@
                         <button id="test-next-btn">▶️ 下一题</button>
                     </div>
                 </div>
+            </div>
+
+            <div class="collapsible-header">⌨️ 快捷键</div>
+            <div class="collapsible-content">
+                <div class="switch-row">
+                    <div class="switch-copy">
+                        <div class="switch-name">刷新后自动显示面板</div>
+                        <div class="switch-desc">关闭时刷新页面不会弹出面板，按 Alt+X 或点悬浮球可随时呼出。</div>
+                    </div>
+                    <button id="toggle-panel-on-start" class="switch-btn is-on" aria-pressed="true">自动显示</button>
+                </div>
+                <div id="hotkey-list"></div>
+                <div class="panel-actions">
+                    <button id="reset-hotkeys-btn">↺ 恢复默认快捷键</button>
+                </div>
+                <div class="hotkey-tip">点右侧键位后直接按下想要的组合键即可录制（Esc 取消）。在输入框、代码区打字时不会触发这些快捷键。</div>
             </div>
 
             <div class="collapsible-header">⚙️ AI 配置</div>
@@ -619,6 +779,125 @@
             logArea.scrollTop = logArea.scrollHeight;
         }
     };
+
+    // --- 启动偏好：刷新后是否自动显示面板（默认不显示） ---
+    let panelVisibleOnStart = GM_getValue(START_VISIBLE_STORAGE_KEY, true) !== false;
+    if (!panelVisibleOnStart) {
+        // 面板创建后立刻收起，悬浮球也不显示，保证页面干净；按 Alt+X 可随时呼出。
+        panel.style.display = "none";
+        floatingBall.style.display = "none";
+    }
+
+    const syncStartVisibleSwitch = () => {
+        const btn = document.getElementById("toggle-panel-on-start");
+        if (!btn) return;
+        btn.textContent = panelVisibleOnStart ? "自动显示" : "不显示";
+        btn.classList.toggle("is-on", panelVisibleOnStart);
+        btn.setAttribute("aria-pressed", panelVisibleOnStart ? "true" : "false");
+    };
+    document.getElementById("toggle-panel-on-start")?.addEventListener("click", () => {
+        panelVisibleOnStart = !panelVisibleOnStart;
+        GM_setValue(START_VISIBLE_STORAGE_KEY, panelVisibleOnStart);
+        syncStartVisibleSwitch();
+        log(panelVisibleOnStart ? "✅ 已设置：刷新页面后自动显示面板。" : "✅ 已设置：刷新页面后不显示面板，按 Alt+X 呼出。");
+    });
+    syncStartVisibleSwitch();
+
+    // --- 动作快捷键：面板渲染 + 录制 ---
+    let actionHotkeys = loadActionHotkeys();
+    // 正在录制的动作 id；录制期间拦截全局按键分发。
+    let recordingActionId = null;
+
+    const renderHotkeyRow = (action) => {
+        const combo = actionHotkeys[action.id];
+        const isRecording = recordingActionId === action.id;
+        const label = isRecording ? "请按组合键…" : formatCombo(combo);
+        const unbound = !combo || !combo.key;
+        return `
+            <div class="hotkey-row">
+                <div class="hotkey-copy">
+                    <div class="hotkey-name">${action.name}</div>
+                    <div class="hotkey-desc">${action.desc}</div>
+                </div>
+                <button class="hotkey-btn${isRecording ? " is-recording" : ""}${unbound && !isRecording ? " is-unbound" : ""}"
+                        data-hotkey-action="${action.id}" title="点击后按下组合键">${label}</button>
+            </div>`;
+    };
+
+    const renderHotkeyList = () => {
+        const list = document.getElementById("hotkey-list");
+        if (!list) return;
+        list.innerHTML = HOTKEY_ACTIONS.map(renderHotkeyRow).join("");
+        list.querySelectorAll("[data-hotkey-action]").forEach((btn) => {
+            btn.addEventListener("click", (event) => {
+                event.stopPropagation();
+                const id = btn.dataset.hotkeyAction;
+                recordingActionId = recordingActionId === id ? null : id;
+                renderHotkeyList();
+                if (recordingActionId) log(`⌨️ 正在录制「${ACTION_BY_ID.get(id).name}」快捷键，请按下组合键，Esc 取消。`);
+            });
+        });
+    };
+    renderHotkeyList();
+
+    // 录制状态下的按键处理。返回 true 表示已消费该事件。
+    const handleRecordingKey = (event) => {
+        if (!recordingActionId) return false;
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.key === "Escape") {
+            const name = ACTION_BY_ID.get(recordingActionId)?.name || "";
+            recordingActionId = null;
+            renderHotkeyList();
+            log(`⌨️ 已取消录制「${name}」。`);
+            return true;
+        }
+        const combo = comboFromEvent(event);
+        // 只按下修饰键时继续等待，不结束录制。
+        if (!combo) return true;
+        if (isReservedCombo(combo)) {
+            log(`⚠️ ${formatCombo(combo)} 是浏览器保留键，请换一个组合。`);
+            return true;
+        }
+        const id = recordingActionId;
+        const action = ACTION_BY_ID.get(id);
+        // 同一个键位不能同时绑两个动作，先解绑旧的。
+        Object.keys(actionHotkeys).forEach((otherId) => {
+            if (otherId !== id && comboMatchesEvent(actionHotkeys[otherId], event)) {
+                actionHotkeys[otherId] = null;
+                log(`ℹ️ 「${ACTION_BY_ID.get(otherId).name}」原快捷键 ${formatCombo(combo)} 已被占用，已解除绑定。`);
+            }
+        });
+        actionHotkeys[id] = combo;
+        saveActionHotkeys(actionHotkeys);
+        recordingActionId = null;
+        renderHotkeyList();
+        log(`✅ 「${action?.name || id}」快捷键已设为 ${formatCombo(combo)}。`);
+        return true;
+    };
+
+    document.getElementById("reset-hotkeys-btn")?.addEventListener("click", () => {
+        actionHotkeys = {};
+        HOTKEY_ACTIONS.forEach((a) => { actionHotkeys[a.id] = cloneCombo(a.def); });
+        saveActionHotkeys(actionHotkeys);
+        recordingActionId = null;
+        renderHotkeyList();
+        log("↺ 快捷键已恢复默认。");
+    });
+
+    // 清除单个动作绑定（录制时按 Backspace 或 Delete）。
+    const clearRecordingBinding = () => {
+        if (!recordingActionId) return false;
+        const id = recordingActionId;
+        const action = ACTION_BY_ID.get(id);
+        actionHotkeys[id] = null;
+        saveActionHotkeys(actionHotkeys);
+        recordingActionId = null;
+        renderHotkeyList();
+        log(`✅ 已解除「${action?.name || id}」的快捷键绑定。`);
+        return true;
+    };
+
 
     // 不让助手按钮的鼠标按下动作提前关闭正在编辑的答案框。
     for (const id of ["ai-single-solve-btn", "answer-all-btn", "full-auto-btn"]) {
@@ -688,7 +967,8 @@
     antiCheckNotify = (message) => log(message);
     antiCheckQueue.splice(0).forEach((message) => log(message));
 
-    // --- 快捷键：Alt+X 显示 / 隐藏面板 ---
+    // --- 快捷键：Alt+X 显示 / 隐藏面板 + 动作快捷键分发 ---
+    const PANEL_HOTKEY_LABEL = "Alt+X";
     const togglePanelByHotkey = createPanelToggle({
         panel,
         floatingBall,
@@ -702,10 +982,35 @@
     document.addEventListener(
         "keydown",
         (event) => {
-            if (!isTogglePanelHotkey(event)) return;
+            // 1. 录制中：优先消费按键（Esc 取消、Delete/Backspace 解绑）。
+            if (recordingActionId) {
+                if (event.key === "Backspace" || event.key === "Delete") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    clearRecordingBinding();
+                    return;
+                }
+                handleRecordingKey(event);
+                return;
+            }
+
+            // 2. 输入类场景不触发全局快捷键，避免影响正常打字与写代码。
+            if (isEditableTarget(event)) return;
+
+            // 3. Alt+X 显示 / 隐藏面板，始终可用。
+            if (isTogglePanelHotkey(event)) {
+                event.preventDefault();
+                event.stopPropagation();
+                togglePanelByHotkey();
+                return;
+            }
+
+            // 4. 用户自定义的动作快捷键。
+            const actionId = findActionByEvent(event, actionHotkeys);
+            if (!actionId) return;
             event.preventDefault();
             event.stopPropagation();
-            togglePanelByHotkey();
+            runHotkeyAction(actionId);
         },
         true
     );
@@ -2219,13 +2524,242 @@ const extractMessageContentFromResponse = (res) => {
         }
     };
 
+    /* #region programming-question
+     * 程序设计题适配（CodeMirror 6 + 控制台）。
+     *  - 题干为图片时同样跳过（与选择/判断题保持一致的策略）。
+     *  - 语言类型从 .info-item 的「语言类型」标签读取，让 AI 按该语言输出，不写死 C++。
+     *  - 代码写入隐藏的 el-input（Vue 真实数据源）并派发 input 事件，CodeMirror 由 Vue 重绘。
+     *  - 写入后回读校验，不一致则放弃，绝不盲目提交。
+     *  - 自动点击「提交运行」，但不自动切换控制台的输入/输出 radio。
+     */
+
+    // 程序设计题的题干在 .qusetion-info 里，第二个 .info-item 才是题目正文，
+    // 第一个是「语言类型」。不能用 selectors.questionText 直接取第一个 value。
+    const getProgrammingPrompt = (box) => {
+        const items = [...box.querySelectorAll('.qusetion-info > .info-item')];
+        for (const item of items) {
+            const label = item.querySelector('.label')?.textContent?.trim() || '';
+            if (label === '语言类型') continue;
+            const value = item.querySelector('.value');
+            // 代码区/控制台的 value 里包着 .info-box，跳过它们。
+            if (!value || value.querySelector('.info-box')) continue;
+            const text = value.textContent?.trim();
+            if (text) return text;
+        }
+        return box.querySelector(selectors.questionText)?.textContent?.trim() || '';
+    };
+
+    const getProgrammingLanguage = (box) => {
+        const items = [...box.querySelectorAll('.qusetion-info > .info-item')];
+        for (const item of items) {
+            const label = item.querySelector('.label')?.textContent?.trim();
+            if (label !== '语言类型') continue;
+            const tag = item.querySelector('.value .el-tag__content')?.textContent?.trim();
+            if (tag) return tag;
+        }
+        // 兜底：从 CodeMirror 容器里找语言提示，找不到按 C++ 处理。
+        return 'C++';
+    };
+
+    // 语言标签形如 "C++(GCC 9.2.0)"、"Java"、"Python 3.8"、"C(GCC 9.2.0)"。
+    const languageHintForPrompt = (label) => {
+        const raw = String(label || '').trim();
+        if (!raw) return 'C++';
+        if (/^C\+\+/i.test(raw)) return 'C++';
+        if (/^C#/i.test(raw)) return 'C#';
+        if (/^C\b/i.test(raw)) return 'C';
+        if (/^java/i.test(raw)) return 'Java';
+        if (/^python/i.test(raw)) return 'Python';
+        if (/^go\b/i.test(raw)) return 'Go';
+        if (/^rust/i.test(raw)) return 'Rust';
+        if (/^javascript|^node/i.test(raw)) return 'JavaScript';
+        if (/^php/i.test(raw)) return 'PHP';
+        if (/^sql/i.test(raw)) return 'SQL';
+        return raw;
+    };
+
+    const getCodeEditorParts = (box) => {
+        const infoBox = box.querySelector('.info-box');
+        const hiddenInput = infoBox?.querySelector(selectors.codeHiddenInput);
+        const cmContent = infoBox?.querySelector(selectors.codeMirrorContent);
+        const consoleInput = box.querySelector(selectors.consoleInput);
+        const submitBtn = box.querySelector(selectors.consoleSubmit);
+        return { infoBox, hiddenInput, cmContent, consoleInput, submitBtn };
+    };
+
+    // CodeMirror 把换行渲染成 .cm-line，空行是 <br>。这是代码的完整数据源。
+    const readCodeMirrorText = (cmContent) => {
+        if (!cmContent) return '';
+        return [...cmContent.querySelectorAll('.cm-line')]
+            .map((line) => line.textContent || '')
+            .join('\n');
+    };
+
+    // 读取当前代码。CodeMirror 视图优先：隐藏 input 是 type="text"，换行会被压掉，
+    // 只能当写入通道，不能当数据源。
+    const readCodeEditorValue = (box) => {
+        const { hiddenInput, cmContent } = getCodeEditorParts(box);
+        const fromView = readCodeMirrorText(cmContent);
+        if (fromView) return fromView;
+        return String(hiddenInput?.value || '');
+    };
+
+    // 归一化只用于校验写入是否生效：去行尾空白、压缩连续空行，避免 CodeMirror 渲染差异误报。
+    const normalizeCodeForCompare = (code) => String(code || '')
+        .replace(/\r\n/g, '\n')
+        .replace(/[ \t]+$/gm, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+
+    // 写入代码。隐藏 input 是 Vue 侧的绑定值，改它并派发 input 事件让 Vue 重绘 CodeMirror；
+    // 同时直接写 CodeMirror 的 DOM 作为即时兜底，避免 Vue watch 未触发时视图不更新。
+    const writeCodeEditorValue = async (box, code, keepGoing = () => true) => {
+        const { hiddenInput, cmContent } = getCodeEditorParts(box);
+        if (!hiddenInput && !cmContent) throw new Error('未找到代码区编辑器。');
+        const value = String(code || '').replace(/\r\n/g, '\n');
+        const doc = (hiddenInput || cmContent).ownerDocument;
+        const win = doc.defaultView;
+
+        if (hiddenInput) {
+            hiddenInput.focus();
+            // 走原生 setter，绕过 Vue 对 value 的拦截并触发响应式更新。
+            const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value').set;
+            setter.call(hiddenInput, value);
+            hiddenInput.dispatchEvent(new win.Event('input', { bubbles: true }));
+            hiddenInput.dispatchEvent(new win.Event('change', { bubbles: true }));
+            hiddenInput.blur();
+        }
+
+        // 等 Vue 重绘 + CodeMirror 视图刷新；视图未更新时直接改 DOM 兜底一次。
+        let deadline = Date.now() + 2000;
+        let fallbackApplied = false;
+        while (Date.now() < deadline) {
+            if (!keepGoing()) throw new Error('操作已取消。');
+            if (normalizeCodeForCompare(readCodeEditorValue(box)) === normalizeCodeForCompare(value)) return true;
+            if (!fallbackApplied && cmContent && Date.now() > deadline - 1400) {
+                // Vue 没有把新值推给 CodeMirror，直接重建行节点。
+                fallbackApplied = true;
+                cmContent.textContent = '';
+                value.split('\n').forEach((line) => {
+                    const div = doc.createElement('div');
+                    div.className = 'cm-line';
+                    if (line) div.textContent = line;
+                    else div.appendChild(doc.createElement('br'));
+                    cmContent.appendChild(div);
+                });
+                cmContent.dispatchEvent(new win.Event('input', { bubbles: true }));
+            }
+            await wait(120);
+        }
+        const actual = normalizeCodeForCompare(readCodeEditorValue(box));
+        const want = normalizeCodeForCompare(value);
+        if (actual === want) return true;
+        throw new Error('代码写入后校验失败（期望 ' + want.length + ' 字符，实际 ' + actual.length +
+            ' 字符' + (fallbackApplied ? '，已尝试直接改视图' : '') + '）。');
+    };
+
+    // 从 AI 返回中抽取纯代码：去掉 Markdown 围栏，去掉语言标记行。
+    const extractCodeBlock = (raw) => {
+        let text = String(raw ?? '').trim();
+        const fenced = text.match(/\x60\x60\x60[a-zA-Z0-9+#]*\s*\n?([\s\S]*?)\x60\x60\x60/);
+        if (fenced) text = fenced[1];
+        else text = text.replace(/^\x60\x60\x60[a-zA-Z0-9+#]*\s*\n?/i, '').replace(/\x60\x60\x60\s*$/i, '');
+        return text.replace(/\r\n/g, '\n').trim();
+    };
+
+    const buildProgrammingPrompt = (questionText, languageLabel, blankTemplate) => {
+        const language = languageHintForPrompt(languageLabel);
+        const template = String(blankTemplate || '').trim();
+        let prompt = `你是一个严谨的编程答题助手。请根据下面的题目要求，用 ${language} 写出完整可编译可运行的代码。\n\n`;
+        prompt += `【题目要求】\n${questionText}\n\n`;
+        if (template) {
+            // 平台通常会给出一个骨架/初始模板，要求 AI 在其基础上补全，避免风格与判题预期不符。
+            prompt += `【平台提供的代码模板（请在模板基础上补全）】\n${template}\n\n`;
+        }
+        prompt += '【输出要求】\n';
+        prompt += '1. 只返回代码本身，不要任何解释、Markdown 围栏或注释说明。\n';
+        prompt += '2. 代码必须完整，包含所有必要的头文件、类定义、函数实现和 main 函数。\n';
+        prompt += '3. 严格遵循题目给出的类名、成员变量名、函数名和签名，不要擅自改名。\n';
+        prompt += '4. 程序的输出格式必须与题目要求完全一致，不要输出多余提示文字。\n';
+        return prompt;
+    };
+
+    const requestProgrammingCode = (prompt) => new Promise((resolve, reject) => {
+        aiConfig.apiKey = GM_getValue("apiKey", "");
+        if (!aiConfig.apiKey) {
+            log("❌ 错误：请先配置API Key。");
+            return reject(new Error("API Key not set"));
+        }
+        GM_xmlhttpRequest({
+            method: "POST",
+            url: aiConfig.apiEndpoint,
+            timeout: 180000,
+            ontimeout: () => reject(new Error("AI 请求超时，请重试。")),
+            headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${aiConfig.apiKey}`,
+            },
+            data: JSON.stringify({
+                model: aiConfig.model,
+                messages: [{ role: "user", content: prompt }],
+                temperature: 0,
+            }),
+            onload: (res) => {
+                try {
+                    const raw = extractMessageContentFromResponse(res);
+                    const code = extractCodeBlock(raw);
+                    if (!code) return reject(new Error("AI 未返回有效代码。"));
+                    resolve(code);
+                } catch (error) {
+                    reject(new Error("AI响应解析失败: " + error.message));
+                }
+            },
+            onerror: (err) => reject(new Error("AI请求失败: " + err.statusText)),
+        });
+    });
+
+    const submitProgrammingRun = async (box, keepGoing = () => true) => {
+        const { submitBtn } = getCodeEditorParts(box);
+        if (!submitBtn) throw new Error('未找到「提交运行」按钮。');
+        if (submitBtn.disabled) throw new Error('「提交运行」按钮当前不可用。');
+        clickVueButton(submitBtn);
+        log('🖱️ 已点击「提交运行」。');
+        // 给判题服务端留出返回时间，便于日志里能看到控制台输出。
+        await wait(1200);
+        if (!keepGoing()) return;
+        const outputText = box.querySelector('.console-box .info-cont .errmsg, .console-box .info-cont pre, .console-box .info-cont code')?.textContent?.trim();
+        if (outputText) log('📤 控制台回显：' + outputText.slice(0, 200));
+    };
+
+    const solveProgrammingQuestion = async (box, keepGoing = () => true) => {
+        const questionText = getProgrammingPrompt(box);
+        if (!questionText) throw new Error('未能读取程序设计题题干。');
+        const imageInStem = !!box.querySelector('.qusetion-info > .info-item .value img');
+        if (!questionText.trim() && imageInStem) throw new Error('程序设计题题干为图片，暂不支持自动解答。');
+        const languageLabel = getProgrammingLanguage(box);
+        const template = readCodeEditorValue(box);
+        log(`💻 程序设计题（${languageLabel}），正在请求 AI 生成代码...`);
+        const prompt = buildProgrammingPrompt(questionText, languageLabel, template);
+        const code = await requestProgrammingCode(prompt);
+        if (!keepGoing()) throw new Error('操作已取消。');
+        log(`🤖 AI 已返回代码（${code.split('\n').length} 行），正在写入代码区...`);
+        await writeCodeEditorValue(box, code, keepGoing);
+        log('✅ 代码区已写入并校验通过。');
+        await submitProgrammingRun(box, keepGoing);
+        return true;
+    };
+    /* #endregion programming-question */
+
     const resolveQuestionBox = (meta) => {
         const box = document.querySelectorAll(selectors.questionBox)[meta.boxIndex];
         if (!box) return null;
         // 切题后重新定位，同时用题干和题型验证，避免按重复题号误取。
-        const text = box.querySelector(selectors.questionText)?.textContent?.trim() || "";
+        // 程序设计题的第一个 .value 是「语言类型」而不是题干，必须用专用取法比对。
         const type = detectQuestionType(box, box.querySelector('.question-type')?.textContent || "");
         if (type !== meta.selectionType) return null;
+        const text = type === "code"
+            ? getProgrammingPrompt(box)
+            : (box.querySelector(selectors.questionText)?.textContent?.trim() || "");
         if (meta.question && meta.question !== '[图片题干]' && text !== meta.question) return null;
         return box;
     };
@@ -2301,7 +2835,11 @@ const extractMessageContentFromResponse = (res) => {
         const text = typeText || "";
         if (text.includes("多选")) return "multiple";
         if (text.includes("判断")) return "judge";
+        if (text.includes("程序设计") || text.includes("编程") || text.includes("代码")) return "code";
         if (text.includes("填空")) return "blank";
+        // 程序设计题没有选项、也没有填空控件，靠 CodeMirror 代码区识别。
+        // 必须在 radio/checkbox 判断之前，因为控制台的「输入/输出」是 el-radio-button。
+        if (box.querySelector(selectors.codeMirrorEditor)) return "code";
         // 用实际选项标签判断：checkbox → 多选, radio → 单选
         if (box.querySelector("label.el-checkbox")) return "multiple";
         if (box.querySelector("label.el-radio")) return "single";
@@ -2338,6 +2876,9 @@ const extractMessageContentFromResponse = (res) => {
                 if (selectionType === "blank") {
                     // 填空题：允许空文本（可能图片题干），但必须有输入框
                     if (getBlankCount(box) === 0 && !typeText?.includes("填空")) return null;
+                } else if (selectionType === "code") {
+                    // 程序设计题没有选项，必须有代码区才纳入。
+                    if (!box.querySelector(selectors.codeMirrorEditor) && !getProgrammingPrompt(box)) return null;
                 } else {
                     if (!questionText || options.length === 0) return null;
                 }
@@ -2347,12 +2888,17 @@ const extractMessageContentFromResponse = (res) => {
                     displayIndex,
                     type: typeText || "",
                     selectionType,
-                    question: questionText || (hasImage ? "[图片题干]" : ""),
+                    // 程序设计题的题干不在 selectors.questionText 指向的那个 .value 里，需要单独取。
+                    question: (selectionType === "code" ? getProgrammingPrompt(box) : questionText) ||
+                        (hasImage ? "[图片题干]" : ""),
                     options,
                     isImage: hasImage,
                 };
                 if (selectionType === "blank") {
                     result.blankCount = getBlankCount(box) || null;
+                }
+                if (selectionType === "code") {
+                    result.language = getProgrammingLanguage(box);
                 }
                 return result;
             })
@@ -2510,6 +3056,13 @@ const extractMessageContentFromResponse = (res) => {
             }
             try {
                 singleTaskPending = true;
+                const currentType = detectQuestionType(questionBox, questionBox.querySelector(".question-type")?.textContent || "");
+                // 程序设计题：生成完整代码 → 写入代码区 → 提交运行，走独立链路。
+                if (currentType === "code") {
+                    await solveProgrammingQuestion(questionBox);
+                    if (getCurrentQuestionBox() !== questionBox) throw new Error("题目已切换，请重新解答当前题。");
+                    return;
+                }
                 log("正在请求AI解答本题...");
                 await waitForCurrentBlankIfNeeded(questionBox);
                 const result = await getAiAnswer(questionBox);
@@ -2558,8 +3111,8 @@ const extractMessageContentFromResponse = (res) => {
         }
     };
 
-    const TYPE_NAMES = { single: "单选题", multiple: "多选题", judge: "判断题", blank: "填空题" };
-    const TYPE_ORDER = ["single", "multiple", "judge", "blank"];
+    const TYPE_NAMES = { single: "单选题", multiple: "多选题", judge: "判断题", blank: "填空题", code: "程序设计题" };
+    const TYPE_ORDER = ["single", "multiple", "judge", "blank", "code"];
 
     answerAllBtn?.addEventListener("click", async () => {
         if (isBulkJsonAnswering) {
@@ -2595,6 +3148,27 @@ const extractMessageContentFromResponse = (res) => {
                 if (!group || group.length === 0) continue;
                 if (!isBulkJsonAnswering) break;
                 const typeName = TYPE_NAMES[selType] || selType;
+
+                // 程序设计题输出的是完整代码而非选项字母/填空文本，必须逐题单独生成，
+                // 不能塞进批量 JSON 问答里，否则会污染答案映射格式。
+                if (selType === "code") {
+                    log(`📋 ${typeName}（${group.length} 题），逐题生成代码...`);
+                    for (const question of group) {
+                        if (!isBulkJsonAnswering) break;
+                        try {
+                            const box = await activateQuestion(question, () => isBulkJsonAnswering);
+                            if (!isBulkJsonAnswering) break;
+                            await solveProgrammingQuestion(box, () => isBulkJsonAnswering);
+                            totalAnswered++;
+                            log(`✅ 题号 ${question.index} 代码已写入并提交运行。`);
+                        } catch (error) {
+                            log(`⚠️ 题号 ${question.index}：${error.message}`);
+                        }
+                        await wait(500);
+                    }
+                    continue;
+                }
+
                 log(`📋 ${typeName}（${group.length} 题），正在请求 AI...`);
                 const prompt = buildBulkPrompt(group);
                 if (!prompt) continue;
@@ -2654,18 +3228,26 @@ const extractMessageContentFromResponse = (res) => {
         }
 
         try {
-            await waitForCurrentBlankIfNeeded(questionBox);
-            const result = await getAiAnswer(questionBox);
-            if (!keepGoing()) return;
-            if (getCurrentQuestionBox() !== questionBox) throw new Error("题目已切换，自动答题停止。");
-            if (result && result.answers && result.answers.length > 0) {
-                if (result.type === "blank") {
-                    if (!await fillBlankInputs(questionBox, result.answers, keepGoing)) throw new Error("填空未完成。");
-                } else {
-                    await selectOptionByText(questionBox, result.answers);
-                }
+            const currentType = detectQuestionType(questionBox, questionBox.querySelector(".question-type")?.textContent || "");
+            // 程序设计题：生成代码 → 写入 → 提交运行；完成后继续走「下一题」流程。
+            if (currentType === "code") {
+                await solveProgrammingQuestion(questionBox, keepGoing);
+                if (!keepGoing()) return;
+                if (getCurrentQuestionBox() !== questionBox) throw new Error("题目已切换，自动答题停止。");
             } else {
-                log("⚠️ AI未能提供答案，跳过本题。");
+                await waitForCurrentBlankIfNeeded(questionBox);
+                const result = await getAiAnswer(questionBox);
+                if (!keepGoing()) return;
+                if (getCurrentQuestionBox() !== questionBox) throw new Error("题目已切换，自动答题停止。");
+                if (result && result.answers && result.answers.length > 0) {
+                    if (result.type === "blank") {
+                        if (!await fillBlankInputs(questionBox, result.answers, keepGoing)) throw new Error("填空未完成。");
+                    } else {
+                        await selectOptionByText(questionBox, result.answers);
+                    }
+                } else {
+                    log("⚠️ AI未能提供答案，跳过本题。");
+                }
             }
         } catch (error) {
             if (!keepGoing()) return;
@@ -2702,21 +3284,88 @@ const extractMessageContentFromResponse = (res) => {
         }, delay);
     };
 
-    fullAutoBtn.addEventListener("click", () => {
+    // 全自动答题：启动 / 停止。按钮与快捷键共用。
+    const startAutoAnswering = () => {
         if (isAutoAnswering) {
             stopAutoAnswering();
-        } else {
-            if (bulkTaskPending || singleTaskPending) {
-                log("⚠️ 已有答题任务运行，请等待或停止后再操作。");
+            return true;
+        }
+        if (bulkTaskPending || singleTaskPending) {
+            log("⚠️ 已有答题任务运行，请等待或停止后再操作。");
+            return false;
+        }
+        isAutoAnswering = true;
+        fullAutoBtn.innerText = "🛑 停止全自动答题";
+        fullAutoBtn.classList.remove("btn-primary");
+        fullAutoBtn.classList.add("btn-danger");
+        log("🟢 全自动答题已启动...");
+        runAutoAnswerStep();
+        return true;
+    };
+    fullAutoBtn.addEventListener("click", startAutoAnswering);
+
+    // --- 快捷键动作分发 ---
+    // 每个动作都走与按钮完全相同的入口，保证行为一致。
+    function runHotkeyAction(actionId) {
+        const action = ACTION_BY_ID.get(actionId);
+        const label = action ? action.name : actionId;
+        switch (actionId) {
+            case "bulk": {
+                if (isBulkJsonAnswering) {
+                    log("⌨️ 批量答题正在运行，按终止快捷键或再等等。");
+                    return;
+                }
+                if (bulkTaskPending || isAutoAnswering || singleTaskPending) {
+                    log("⚠️ 已有答题任务运行，请等待或停止后再操作。");
+                    return;
+                }
+                log(`⌨️ 快捷键触发「${label}」。`);
+                answerAllBtn?.click();
                 return;
             }
-            isAutoAnswering = true;
-            fullAutoBtn.innerText = "🛑 停止全自动答题";
-            fullAutoBtn.classList.remove("btn-primary");
-            fullAutoBtn.classList.add("btn-danger");
-            log("🟢 全自动答题已启动...");
-            runAutoAnswerStep();
+            case "auto": {
+                log(`⌨️ 快捷键触发「${label}」。`);
+                startAutoAnswering();
+                return;
+            }
+            case "stop": {
+                stopCurrentAnswering();
+                return;
+            }
+            case "single": {
+                if (bulkTaskPending || isAutoAnswering || singleTaskPending) {
+                    log("⚠️ 已有答题任务运行，请等待或停止后再操作。");
+                    return;
+                }
+                log(`⌨️ 快捷键触发「${label}」。`);
+                document.getElementById("ai-single-solve-btn")?.click();
+                return;
+            }
+            default:
+                return;
         }
-    });
+    }
+
+    // 终止：批量答题和全自动答题都要能停下来。
+    function stopCurrentAnswering() {
+        let stopped = false;
+        if (isBulkJsonAnswering) {
+            isBulkJsonAnswering = false;
+            log("🛑 已通过快捷键终止批量答题。");
+            if (answerAllBtn) {
+                answerAllBtn.disabled = true;
+                answerAllBtn.innerText = "正在停止…";
+            }
+            stopped = true;
+        }
+        if (isAutoAnswering) {
+            stopAutoAnswering();
+            stopped = true;
+        }
+        if (!stopped) {
+            log("⌨️ 当前没有正在运行的答题任务。");
+        }
+        return stopped;
+    }
     }
 })();
